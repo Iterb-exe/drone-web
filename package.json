@@ -21,5 +21,9 @@
   "homepage": "https://github.com/Iterb-exe/drone-web#readme",
   "devDependencies": {
     "concurrently": "^10.0.6"
+  },
+  "dependencies": {
+    "@serialport/parser-readline": "^13.0.0",
+    "serialport": "^13.0.0"
   }
 }
