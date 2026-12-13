@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { useParams, Link, Navigate } from "react-router-dom";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useParams, Link } from "react-router-dom";
 import uPlot from "uplot";
 import {
   ArrowLeft,
@@ -8,56 +8,63 @@ import {
   Calendar,
   Clock,
   Compass,
-  FileText,
   Pause,
   Play,
   RotateCcw,
   ShieldAlert,
 } from "lucide-react";
-import { MOCK_FLIGHTS } from "../data/mockFlights";
+import { getRecordedFlight, HistoryError } from "../data/flights";
+import { formatFlightDate, formatFlightDuration, formatFlightTime } from "../data/flight-display";
 import DroneAttitude3D from "../components/DroneAttitude3D";
-import type { TelemetryPacket } from "../../../shared/types";
+import FlightStatus from "../components/FlightStatus";
+import type { FlightDetails, FlightSample } from "../../../shared/types";
 import type { SeriesConfig } from "../components/RealtimeChart";
+
+const GAP_MS = 250;
+const altitudeSeries: SeriesConfig[] = [
+  { label: "Wysokość", color: "#38bdf8", unit: "m", extract: (packet) => packet.altitude },
+];
+const voltageSeries: SeriesConfig[] = [
+  { label: "Napięcie", color: "#fbbf24", unit: "V", extract: (packet) => packet.batteryVoltage },
+];
+const attitudeSeries: SeriesConfig[] = [
+  { label: "Roll", color: "#818cf8", unit: "°", extract: (packet) => packet.roll },
+  { label: "Pitch", color: "#c084fc", unit: "°", extract: (packet) => packet.pitch },
+];
 
 interface RecordedFlightChartProps {
   title: string;
-  samples: TelemetryPacket[];
+  samples: FlightSample[];
   series: SeriesConfig[];
-  yRange: [number, number];
-  activeIndex: number;
-  onSelectIndex: (index: number) => void;
+  elapsedMs: number;
+  onSeek: (elapsedMs: number) => void;
 }
 
 function RecordedFlightChart({
   title,
   samples,
   series,
-  yRange,
-  activeIndex,
-  onSelectIndex,
+  elapsedMs,
+  onSeek,
 }: RecordedFlightChartProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const plotRef = useRef<uPlot | null>(null);
-  const onSelectRef = useRef(onSelectIndex);
-  const seriesRef = useRef(series);
-  const yRangeRef = useRef(yRange);
 
-  onSelectRef.current = onSelectIndex;
-  seriesRef.current = series;
-  yRangeRef.current = yRange;
-
-  // Inicjalizacja wykresu TYLKO przy zmianie zestawu próbek (lotu),
-  // dzięki czemu wykres nigdy nie jest niszczony w trakcie odtwarzania!
   useEffect(() => {
     if (!containerRef.current || samples.length === 0) return;
 
-    const currentSeries = seriesRef.current;
-    const currentYRange = yRangeRef.current;
-
-    const timestamps = samples.map((p: TelemetryPacket) => p.timestampMs / 1000);
-    const values = currentSeries.map((s: SeriesConfig) =>
-      samples.map((p: TelemetryPacket) => s.extract(p))
-    );
+    const timestamps: number[] = [];
+    const values = series.map(() => [] as (number | null)[]);
+    let previousMs: number | undefined;
+    for (const sample of samples) {
+      if (previousMs !== undefined && sample.elapsedMs - previousMs > GAP_MS) {
+        timestamps.push((previousMs + sample.elapsedMs) / 2000);
+        values.forEach((column) => column.push(null));
+      }
+      timestamps.push(sample.elapsedMs / 1000);
+      series.forEach((config, index) => values[index].push(config.extract(sample)));
+      previousMs = sample.elapsedMs;
+    }
     const data: uPlot.AlignedData = [timestamps, ...values];
 
     const opts: uPlot.Options = {
@@ -65,40 +72,36 @@ function RecordedFlightChart({
       height: window.innerWidth < 640 ? 220 : 260,
       cursor: {
         focus: { prox: -1 },
+        drag: { x: false, y: false },
       },
       scales: {
         x: { time: false },
-        y: { range: currentYRange },
       },
       axes: [
         {
           stroke: "#71717a",
           grid: { stroke: "#27272a", width: 1 },
-          values: (_u, vals) => vals.map((v) => `${v.toFixed(0)}s`),
+          values: (_u, vals) => vals.map((v) => `${Number(v.toFixed(2))} s`),
         },
         {
           stroke: "#71717a",
           grid: { stroke: "#27272a", width: 1 },
           values: (_u, vals) =>
-            vals.map((v) => `${v.toFixed(1)} ${currentSeries[0]?.unit ?? ""}`),
+            vals.map((v) => `${v.toFixed(1)} ${series[0]?.unit ?? ""}`),
         },
       ],
       series: [
         {
           label: "Czas lotu",
-          value: (_u, v) => (v != null ? `${v.toFixed(0)} s` : "--"),
+          value: (_u, v) => (v != null ? `${v.toFixed(2)} s` : "--"),
         },
-        ...currentSeries.map((s: SeriesConfig, idx: number) => ({
+        ...series.map((s) => ({
           label: `${s.label} (${s.unit})`,
           stroke: s.color,
           width: 2,
           fill: `${s.color}15`,
-          value: (u: uPlot, rawValue: number | null) => {
-            if (rawValue != null) return `${rawValue.toFixed(2)} ${s.unit}`;
-            const arr = u.data[idx + 1];
-            const last = arr && arr.length > 0 ? arr[arr.length - 1] : null;
-            return last != null ? `${Number(last).toFixed(2)} ${s.unit}` : "--";
-          },
+          value: (_u: uPlot, value: number | null) =>
+            value == null ? "--" : `${value.toFixed(2)} ${s.unit}`,
         })),
       ],
     };
@@ -106,12 +109,12 @@ function RecordedFlightChart({
     const u = new uPlot(opts, data, containerRef.current);
     plotRef.current = u;
 
-    const handleMouseDown = () => {
-      if (u.cursor.idx != null) {
-        onSelectRef.current(u.cursor.idx);
-      }
+    const handlePointerDown = (event: PointerEvent) => {
+      if (!event.isPrimary || event.button !== 0 || samples.length < 2) return;
+      const position = event.clientX - u.over.getBoundingClientRect().left;
+      onSeek(u.posToVal(position, "x") * 1000);
     };
-    u.over.addEventListener("mousedown", handleMouseDown);
+    u.over.addEventListener("pointerdown", handlePointerDown);
 
     const resizeObserver = new ResizeObserver((entries) => {
       for (const entry of entries) {
@@ -125,22 +128,21 @@ function RecordedFlightChart({
     resizeObserver.observe(containerRef.current);
 
     return () => {
-      u.over.removeEventListener("mousedown", handleMouseDown);
+      u.over.removeEventListener("pointerdown", handlePointerDown);
       resizeObserver.disconnect();
       u.destroy();
       plotRef.current = null;
     };
-  }, [samples]);
+  }, [samples, series, onSeek]);
 
   // Lekka aktualizacja samego kursora (bez przebudowy DOM i bez skakania scrolla)
   useEffect(() => {
     const u = plotRef.current;
-    if (!u || !samples[activeIndex] || u.bbox.width <= 0) return;
+    if (!u || samples.length < 2 || u.bbox.width <= 0) return;
 
-    const timeSec = samples[activeIndex].timestampMs / 1000;
-    const leftPx = u.valToPos(timeSec, "x");
+    const leftPx = u.valToPos(elapsedMs / 1000, "x");
     u.setCursor({ left: leftPx, top: 20 }, false);
-  }, [activeIndex, samples]);
+  }, [elapsedMs, samples]);
 
   return (
     <div className="p-4 sm:p-5 rounded-xl bg-zinc-900 border border-zinc-800 space-y-3">
@@ -162,97 +164,103 @@ function RecordedFlightChart({
 
 export default function FlightOverview() {
   const { flightId } = useParams<{ flightId: string }>();
+  return flightId ? <FlightLoader key={flightId} flightId={flightId} /> : null;
+}
 
-  const flight = useMemo(
-    () => MOCK_FLIGHTS.find((f) => f.id === flightId),
-    [flightId]
+function FlightLoader({ flightId }: { flightId: string }) {
+  const [attempt, setAttempt] = useState(0);
+  const [result, setResult] = useState<{
+    attempt: number;
+    recorded?: { flight: FlightDetails; samples: FlightSample[] };
+    notFound?: boolean;
+  }>();
+
+  useEffect(() => {
+    const request = new AbortController();
+    getRecordedFlight(flightId, request.signal).then(
+      (recorded) => {
+        if (!request.signal.aborted) setResult({ attempt, recorded });
+      },
+      (error: unknown) => {
+        if (!request.signal.aborted) {
+          setResult({ attempt, notFound: error instanceof HistoryError && error.status === 404 });
+        }
+      },
+    );
+    return () => request.abort();
+  }, [flightId, attempt]);
+
+  if (!result || result.attempt !== attempt) {
+    return <p role="status" className="text-sm text-zinc-400">Wczytywanie zapisanego lotu…</p>;
+  }
+  if (result.recorded?.samples.length) return <FlightReplay {...result.recorded} />;
+
+  const message = result.notFound
+    ? "Nie znaleziono zapisanego lotu."
+    : result.recorded
+      ? "Brak próbek do odtworzenia."
+      : "Nie udało się odczytać zapisanego lotu.";
+  return (
+    <div className="space-y-3">
+      <p role="status">{message}</p>
+      <Link to="/" className="mr-4 text-sky-400">Wróć do historii</Link>
+      {!result.notFound && !result.recorded && (
+        <button type="button" className="text-sky-400" onClick={() => setAttempt((value) => value + 1)}>
+          Spróbuj ponownie
+        </button>
+      )}
+    </div>
   );
+}
 
-  const [selectedIndex, setSelectedIndex] = useState(0);
+function findSampleIndex(samples: FlightSample[], elapsedMs: number): number {
+  let low = 0;
+  let high = samples.length - 1;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (samples[middle].elapsedMs <= elapsedMs) low = middle;
+    else high = middle - 1;
+  }
+  return low;
+}
+
+function FlightReplay({ flight, samples }: { flight: FlightDetails; samples: FlightSample[] }) {
+  const [elapsedMs, setElapsedMs] = useState(0);
+  const playhead = useRef(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackSpeed, setPlaybackSpeed] = useState<1 | 2 | 5>(1);
+  const { durationMs, stats } = flight;
 
-  useEffect(() => {
-    setSelectedIndex(0);
+  const seek = useCallback((timeMs: number) => {
+    if (!Number.isFinite(timeMs)) return;
+    const position = Math.max(0, Math.min(timeMs, durationMs));
     setIsPlaying(false);
-  }, [flightId]);
+    playhead.current = position;
+    setElapsedMs(position);
+  }, [durationMs]);
 
   useEffect(() => {
-    if (!isPlaying || !flight) return;
+    if (!isPlaying) return;
+    const initialMs = playhead.current;
+    const started = performance.now();
+    let frame: number;
 
-    const intervalMs = Math.max(30, Math.round(250 / playbackSpeed));
-    const timer = setInterval(() => {
-      setSelectedIndex((prev: number) => {
-        if (prev >= flight.samples.length - 1) {
-          setIsPlaying(false);
-          return prev;
-        }
-        return prev + 1;
-      });
-    }, intervalMs);
+    function advance(now: number): void {
+      const position = Math.min(durationMs, initialMs + (now - started) * playbackSpeed);
+      playhead.current = position;
+      setElapsedMs(position);
+      if (position < durationMs) frame = requestAnimationFrame(advance);
+      else setIsPlaying(false);
+    }
 
-    return () => clearInterval(timer);
-  }, [isPlaying, playbackSpeed, flight]);
+    frame = requestAnimationFrame(advance);
+    return () => cancelAnimationFrame(frame);
+  }, [durationMs, isPlaying, playbackSpeed]);
 
-  const stats = useMemo(() => {
-    if (!flight || flight.samples.length === 0) return null;
-    const s: TelemetryPacket[] = flight.samples;
-    const count = s.length;
-
-    const altitudes = s.map((p: TelemetryPacket) => p.altitude);
-    const voltages = s.map((p: TelemetryPacket) => p.batteryVoltage);
-    const absRolls = s.map((p: TelemetryPacket) => Math.abs(p.roll));
-    const absPitches = s.map((p: TelemetryPacket) => Math.abs(p.pitch));
-
-    const avgAltitude =
-      altitudes.reduce((a: number, b: number) => a + b, 0) / count;
-    const maxAltitude = Math.max(...altitudes);
-
-    const startVoltage = voltages[0];
-    const endVoltage = voltages[voltages.length - 1];
-    const minVoltage = Math.min(...voltages);
-    const avgVoltage =
-      voltages.reduce((a: number, b: number) => a + b, 0) / count;
-
-    const maxRoll = Math.max(...absRolls);
-    const maxPitch = Math.max(...absPitches);
-    const avgRoll =
-      absRolls.reduce((a: number, b: number) => a + b, 0) / count;
-    const avgPitch =
-      absPitches.reduce((a: number, b: number) => a + b, 0) / count;
-
-    return {
-      avgAltitude,
-      maxAltitude,
-      startVoltage,
-      endVoltage,
-      minVoltage,
-      avgVoltage,
-      maxRoll,
-      maxPitch,
-      avgRoll,
-      avgPitch,
-      totalSamples: count,
-    };
-  }, [flight]);
-
-  if (!flight || !stats) {
-    return <Navigate to="/" replace />;
-  }
-
-  const currentSample: TelemetryPacket =
-    flight.samples[selectedIndex] ?? flight.samples[0];
-  const currentSec = Math.round(currentSample.timestampMs / 1000);
-
-  const formatMmSs = (sec: number) => {
-    const m = Math.floor(sec / 60)
-      .toString()
-      .padStart(2, "0");
-    const s = Math.floor(sec % 60)
-      .toString()
-      .padStart(2, "0");
-    return `${m}:${s}`;
-  };
+  const selectedIndex = findSampleIndex(samples, elapsedMs);
+  const currentSample = samples[selectedIndex];
+  const inGap = elapsedMs - currentSample.elapsedMs > GAP_MS;
+  const currentSec = (elapsedMs / 1000).toFixed(2);
 
   return (
     <div className="space-y-6 sm:space-y-8">
@@ -271,23 +279,8 @@ export default function FlightOverview() {
             <h2 className="text-xl sm:text-3xl font-bold font-mono text-sky-400">
               {flight.id}
             </h2>
-            <span
-              className={`px-3 py-1 rounded-full text-xs font-medium ${
-                flight.hadFailsafe
-                  ? "bg-amber-500/10 text-amber-400 border border-amber-500/20"
-                  : "bg-emerald-500/10 text-emerald-400 border border-emerald-500/20"
-              }`}
-            >
-              {flight.hadFailsafe
-                ? "Wykryto Failsafe w trakcie lotu"
-                : "Lot zakończony pomyślnie"}
-            </span>
+            <FlightStatus flight={flight} />
           </div>
-
-          <p className="text-xs sm:text-sm text-zinc-400 flex items-center gap-2">
-            <FileText className="w-4 h-4 text-zinc-500 shrink-0" />
-            {flight.notes}
-          </p>
         </div>
 
         <div className="grid grid-cols-2 sm:flex sm:flex-wrap gap-3 text-xs sm:text-sm">
@@ -295,14 +288,14 @@ export default function FlightOverview() {
             <span className="text-zinc-400 block text-xs">Data lotu</span>
             <span className="font-semibold text-zinc-100 flex items-center gap-1.5 mt-0.5">
               <Calendar className="w-3.5 h-3.5 text-sky-400" />
-              {flight.date}
+              {formatFlightDate(flight.startedAtMs)}
             </span>
           </div>
 
           <div className="px-4 py-2.5 rounded-xl bg-zinc-900 border border-zinc-800">
             <span className="text-zinc-400 block text-xs">Przedział czasu</span>
             <span className="font-semibold text-zinc-100 tabular-nums block mt-0.5">
-              {flight.startTime} – {flight.endTime}
+              {formatFlightTime(flight.startedAtMs)} – {formatFlightTime(flight.endedAtMs)}
             </span>
           </div>
 
@@ -310,7 +303,7 @@ export default function FlightOverview() {
             <span className="text-zinc-400 block text-xs">Czas trwania</span>
             <span className="font-semibold text-emerald-400 flex items-center gap-1.5 mt-0.5">
               <Clock className="w-3.5 h-3.5" />
-              {flight.durationFormatted} ({flight.durationSec} s)
+              {formatFlightDuration(durationMs)}
             </span>
           </div>
         </div>
@@ -322,23 +315,22 @@ export default function FlightOverview() {
           Odtwarzacz przebiegu lotu 3D i oś czasu (Timeline)
         </h3>
 
-        <DroneAttitude3D
-          overridePacket={currentSample}
-          maxAltitudeScale={Math.max(15, Math.ceil(stats.maxAltitude))}
-        />
+        <DroneAttitude3D overridePacket={currentSample} trackSamples={samples} />
 
         <div className="p-4 sm:p-5 rounded-xl bg-zinc-900 border border-zinc-800 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2">
               <button
                 type="button"
+                disabled={durationMs === 0}
                 onClick={() => {
-                  if (selectedIndex >= flight.samples.length - 1) {
-                    setSelectedIndex(0);
+                  if (isPlaying) setIsPlaying(false);
+                  else {
+                    if (playhead.current >= durationMs) seek(0);
+                    setIsPlaying(true);
                   }
-                  setIsPlaying((prev) => !prev);
                 }}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-zinc-950 font-semibold text-xs sm:text-sm transition-colors cursor-pointer"
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-zinc-950 font-semibold text-xs sm:text-sm transition-colors cursor-pointer disabled:opacity-50"
               >
                 {isPlaying ? (
                   <>
@@ -355,10 +347,7 @@ export default function FlightOverview() {
 
               <button
                 type="button"
-                onClick={() => {
-                  setIsPlaying(false);
-                  setSelectedIndex(0);
-                }}
+                onClick={() => seek(0)}
                 title="Przewiń na początek"
                 className="p-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 border border-zinc-700 transition-colors cursor-pointer"
               >
@@ -385,8 +374,8 @@ export default function FlightOverview() {
 
             <div className="text-xs sm:text-sm font-mono tabular-nums text-zinc-300 bg-zinc-950 px-3 py-1.5 rounded-lg border border-zinc-800">
               Czas misji:{" "}
-              <strong className="text-sky-400">{formatMmSs(currentSec)}</strong>{" "}
-              / {formatMmSs(flight.durationSec)}{" "}
+              <strong className="text-sky-400">{formatFlightDuration(elapsedMs)}</strong>{" "}
+              / {formatFlightDuration(durationMs)}{" "}
               <span className="text-zinc-500">({currentSec}s)</span>
             </div>
           </div>
@@ -395,22 +384,24 @@ export default function FlightOverview() {
             <input
               type="range"
               min={0}
-              max={flight.samples.length - 1}
-              value={selectedIndex}
-              onChange={(e) => {
-                setIsPlaying(false);
-                setSelectedIndex(Number(e.target.value));
-              }}
+              max={durationMs}
+              value={Math.round(elapsedMs)}
+              disabled={durationMs === 0}
+              aria-label="Czas odtwarzania lotu"
+              onChange={(event) => seek(Number(event.target.value))}
               className="w-full h-2 bg-zinc-800 rounded-lg appearance-none cursor-pointer accent-sky-400"
             />
             <div className="flex justify-between text-[11px] font-mono text-zinc-500">
-              <span>00:00 (Start: {flight.startTime})</span>
-              <span>Połowa misji</span>
+              <span>00:00 (Start: {formatFlightTime(flight.startedAtMs)})</span>
               <span>
-                {formatMmSs(flight.durationSec)} (Koniec: {flight.endTime})
+                {formatFlightDuration(durationMs)} (Koniec: {formatFlightTime(flight.endedAtMs)})
               </span>
             </div>
           </div>
+
+          {inGap && (
+            <p className="text-xs text-amber-400">Przerwa w zapisie. Podgląd pokazuje ostatnią dostępną próbkę.</p>
+          )}
 
           <div className="pt-3 border-t border-zinc-800/80 grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
             <div className="p-2.5 rounded-lg bg-zinc-950/70 border border-zinc-800/70">
@@ -496,7 +487,7 @@ export default function FlightOverview() {
               <span className="text-xs font-medium">Pakiet LiPo 4S</span>
               <Battery className="w-4 h-4 text-amber-400" />
             </div>
-            <div className="grid grid-cols-3 gap-2 pt-1">
+            <div className="grid grid-cols-2 gap-2 pt-1">
               <div>
                 <span className="text-xs text-zinc-500 block">Start</span>
                 <span className="text-sm sm:text-base font-bold tabular-nums text-zinc-100">
@@ -510,9 +501,15 @@ export default function FlightOverview() {
                 </span>
               </div>
               <div>
-                <span className="text-xs text-zinc-500 block">Min (Koniec)</span>
+                <span className="text-xs text-zinc-500 block">Minimum</span>
                 <span className="text-sm sm:text-base font-bold tabular-nums text-amber-400">
                   {stats.minVoltage.toFixed(2)} V
+                </span>
+              </div>
+              <div>
+                <span className="text-xs text-zinc-500 block">Koniec</span>
+                <span className="text-sm sm:text-base font-bold tabular-nums text-zinc-100">
+                  {stats.endVoltage.toFixed(2)} V
                 </span>
               </div>
             </div>
@@ -548,7 +545,7 @@ export default function FlightOverview() {
               <div>
                 <span className="text-xs text-zinc-500 block">Zapisane próbki</span>
                 <span className="text-lg sm:text-xl font-bold tabular-nums text-zinc-100">
-                  {stats.totalSamples} pkt
+                  {flight.sampleCount} pkt
                 </span>
               </div>
               <div>
@@ -575,66 +572,27 @@ export default function FlightOverview() {
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <RecordedFlightChart
             title="Profil wysokości barometrycznej (AGL)"
-            samples={flight.samples}
-            activeIndex={selectedIndex}
-            onSelectIndex={(idx: number) => {
-              setIsPlaying(false);
-              setSelectedIndex(idx);
-            }}
-            yRange={[0, Math.ceil(stats.maxAltitude + 4)]}
-            series={[
-              {
-                label: "Wysokość",
-                color: "#38bdf8",
-                unit: "m",
-                extract: (p: TelemetryPacket) => p.altitude,
-              },
-            ]}
+            samples={samples}
+            elapsedMs={elapsedMs}
+            onSeek={seek}
+            series={altitudeSeries}
           />
 
           <RecordedFlightChart
             title="Krzywa rozładowania pakietu 4S LiPo"
-            samples={flight.samples}
-            activeIndex={selectedIndex}
-            onSelectIndex={(idx: number) => {
-              setIsPlaying(false);
-              setSelectedIndex(idx);
-            }}
-            yRange={[13.5, 17.0]}
-            series={[
-              {
-                label: "Napięcie",
-                color: "#fbbf24",
-                unit: "V",
-                extract: (p: TelemetryPacket) => p.batteryVoltage,
-              },
-            ]}
+            samples={samples}
+            elapsedMs={elapsedMs}
+            onSeek={seek}
+            series={voltageSeries}
           />
         </div>
 
         <RecordedFlightChart
           title="Przebieg orientacji kątowej (Roll & Pitch)"
-          samples={flight.samples}
-          activeIndex={selectedIndex}
-          onSelectIndex={(idx: number) => {
-            setIsPlaying(false);
-            setSelectedIndex(idx);
-          }}
-          yRange={[-16, 16]}
-          series={[
-            {
-              label: "Roll",
-              color: "#818cf8",
-              unit: "°",
-              extract: (p: TelemetryPacket) => p.roll,
-            },
-            {
-              label: "Pitch",
-              color: "#c084fc",
-              unit: "°",
-              extract: (p: TelemetryPacket) => p.pitch,
-            },
-          ]}
+          samples={samples}
+          elapsedMs={elapsedMs}
+          onSeek={seek}
+          series={attitudeSeries}
         />
       </section>
     </div>

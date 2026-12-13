@@ -1,93 +1,124 @@
 import {
-  createContext,
-  useContext,
+  useCallback,
   useEffect,
   useRef,
   useState,
   type ReactNode,
 } from "react";
 import type { TelemetryPacket } from "../../../shared/types";
-
-type PacketListener = (history: TelemetryPacket[]) => void;
-
-interface TelemetryContextType {
-  /** Dane odświeżane wolniej (co 400 ms) dla czytelności liczb w UI */
-  displayTelemetry: TelemetryPacket | null;
-  connected: boolean;
-  /** Zwraca ostatnie zapisane pakiety z bufora */
-  getHistory: () => TelemetryPacket[];
-  /** Subskrypcja pełnego strumienia 20 Hz dla wykresów uPlot */
-  subscribeChart: (listener: PacketListener) => () => void;
-}
-
-const TelemetryContext = createContext<TelemetryContextType | null>(null);
+import { parseTelemetryLine } from "../../../shared/telemetry";
+import { TelemetryContext, type PacketListener, type TelemetryContextType } from "./useTelemetry";
 
 const MAX_HISTORY_POINTS = 200; // 200 pakietów * 50 ms = 10 sekund historii na wykresie
 const UI_THROTTLE_MS = 400;     // Aktualizacja tekstu w UI co 400 ms (2.5 raza na sekundę)
+const STALE_AFTER_MS = 2000;
+const INITIAL_RETRY_MS = 500;
+const MAX_RETRY_MS = 10_000;
 
 export function TelemetryProvider({ children }: { children: ReactNode }) {
   const [displayTelemetry, setDisplayTelemetry] = useState<TelemetryPacket | null>(null);
-  const [connected, setConnected] = useState(false);
+  const [connectionStatus, setConnectionStatus] =
+    useState<TelemetryContextType["connectionStatus"]>("connecting");
+  const [telemetryFresh, setTelemetryFresh] = useState(false);
 
   const historyRef = useRef<TelemetryPacket[]>([]);
-  const lastUiUpdateRef = useRef<number>(0);
   const listenersRef = useRef<Set<PacketListener>>(new Set());
 
   useEffect(() => {
-    const ws = new WebSocket("ws://localhost:8080");
+    const url = new URL("/telemetry", window.location.href);
+    url.protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    let activeSocket: WebSocket | undefined;
+    let retryTimer: ReturnType<typeof setTimeout>;
+    let retryMs = INITIAL_RETRY_MS;
+    let disposed = false;
+    let lastPacketAt: number | undefined;
+    let lastUiUpdate = -Infinity;
 
-    ws.onopen = () => setConnected(true);
-    ws.onclose = () => setConnected(false);
+    function notifyCharts(): void {
+      listenersRef.current.forEach((listener) => listener(historyRef.current));
+    }
 
-    ws.onmessage = (event) => {
-      try {
-        const packet: TelemetryPacket = JSON.parse(event.data);
+    function clearTelemetry(): void {
+      lastPacketAt = undefined;
+      lastUiUpdate = -Infinity;
+      historyRef.current = [];
+      setTelemetryFresh(false);
+      setDisplayTelemetry(null);
+      notifyCharts();
+    }
 
-        // 1. Zapis do bufora kołowego (pełne 20 Hz dla wykresów)
-        historyRef.current.push(packet);
-        if (historyRef.current.length > MAX_HISTORY_POINTS) {
-          historyRef.current.shift();
-        }
+    function connect(): void {
+      if (disposed) return;
+      const ws = new WebSocket(url);
+      activeSocket = ws;
+      ws.onopen = () => {
+        retryMs = INITIAL_RETRY_MS;
+        setConnectionStatus("connected");
+      };
+      ws.onerror = () => ws.close();
+      ws.onclose = () => {
+        activeSocket = undefined;
+        clearTelemetry();
+        setConnectionStatus("reconnecting");
+        retryTimer = setTimeout(connect, retryMs);
+        retryMs = Math.min(retryMs * 2, MAX_RETRY_MS);
+      };
+      ws.onmessage = ({ data }) => {
+        if (typeof data !== "string") return;
+        const packet = parseTelemetryLine(data);
+        if (!packet) return;
 
-        // Powiadomienie aktywnego wykresu
-        listenersRef.current.forEach((listener) => listener(historyRef.current));
-
-        // 2. Throttling dla widoku liczb (aktualizacja stanu Reacta co 400 ms)
         const now = performance.now();
-        if (now - lastUiUpdateRef.current >= UI_THROTTLE_MS) {
-          lastUiUpdateRef.current = now;
+        if (lastPacketAt !== undefined && now - lastPacketAt >= STALE_AFTER_MS) clearTelemetry();
+        const previous = historyRef.current.at(-1);
+        if (previous?.timestampMs === packet.timestampMs) return;
+        if (previous && packet.timestampMs < previous.timestampMs) clearTelemetry();
+
+        if (lastPacketAt === undefined) setTelemetryFresh(true);
+        lastPacketAt = now;
+        historyRef.current.push(packet);
+        if (historyRef.current.length > MAX_HISTORY_POINTS) historyRef.current.shift();
+        notifyCharts();
+
+        if (now - lastUiUpdate >= UI_THROTTLE_MS) {
+          lastUiUpdate = now;
           setDisplayTelemetry(packet);
         }
-      } catch (err) {
-        console.error("Błąd parsowania telemetrii:", err);
+      };
+    }
+
+    retryTimer = setTimeout(connect, 0);
+    const staleTimer = setInterval(() => {
+      if (lastPacketAt !== undefined && performance.now() - lastPacketAt >= STALE_AFTER_MS) {
+        clearTelemetry();
+      }
+    }, 250);
+    return () => {
+      disposed = true;
+      clearTimeout(retryTimer);
+      clearInterval(staleTimer);
+      if (activeSocket) {
+        activeSocket.onopen = activeSocket.onclose = activeSocket.onerror = activeSocket.onmessage = null;
+        activeSocket.close();
       }
     };
-
-    return () => ws.close();
   }, []);
 
-  const getHistory = () => historyRef.current;
+  const getHistory = useCallback(() => historyRef.current, []);
 
-  const subscribeChart = (listener: PacketListener) => {
-    listenersRef.current.add(listener);
+  const subscribeChart = useCallback((listener: PacketListener) => {
+    const listeners = listenersRef.current;
+    listeners.add(listener);
     return () => {
-      listenersRef.current.delete(listener);
+      listeners.delete(listener);
     };
-  };
+  }, []);
 
   return (
     <TelemetryContext.Provider
-      value={{ displayTelemetry, connected, getHistory, subscribeChart }}
+      value={{ displayTelemetry, connectionStatus, telemetryFresh, getHistory, subscribeChart }}
     >
       {children}
     </TelemetryContext.Provider>
   );
-}
-
-export function useTelemetry() {
-  const ctx = useContext(TelemetryContext);
-  if (!ctx) {
-    throw new Error("useTelemetry musi być użyty wewnątrz TelemetryProvider");
-  }
-  return ctx;
 }

@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
 import { Canvas, useFrame } from "@react-three/fiber";
-import { OrbitControls } from "@react-three/drei";
+import { Line, OrbitControls } from "@react-three/drei";
 import * as THREE from "three";
 import { Compass, RotateCcw, ArrowUpDown, Box, Eye } from "lucide-react";
-import { useTelemetry } from "../context/TelemetryContext";
-import type { TelemetryPacket } from "../../../shared/types";
+import { useTelemetry } from "../context/useTelemetry";
+import type { FlightSample, TelemetryPacket } from "../../../shared/types";
+
+type OrbitControlsImpl = ComponentRef<typeof OrbitControls>;
 
 // Poziom ziemi: y = 0.0 m (1 jednostka w Three.js = 1.0 metr w rzeczywistości)
 const GROUND_Y = 0;
@@ -12,6 +14,43 @@ const GROUND_Y = 0;
 const DRONE_BOUNDS_M = 0.5;
 // Odległość od spodu płóz drona do środka jego układu współrzędnych
 const LANDING_GEAR_OFFSET_M = 0.045;
+const MAX_CONTINUOUS_GAP_MS = 250;
+
+function buildTrail(samples?: FlightSample[]) {
+  const bounds = new THREE.Box3();
+  const segments: THREE.Vector3[][] = [];
+  let segment: THREE.Vector3[] | undefined;
+  let previousMs: number | undefined;
+
+  for (const sample of samples ?? []) {
+    if (!sample.position) {
+      segment = undefined;
+      continue;
+    }
+
+    const { eastM, northM } = sample.position;
+    const point = new THREE.Vector3(eastM, Math.max(0, sample.altitude) + LANDING_GEAR_OFFSET_M, -northM);
+    const gap = previousMs !== undefined && sample.elapsedMs - previousMs > MAX_CONTINUOUS_GAP_MS;
+    if (!segment || gap) {
+      segment = [];
+      segments.push(segment);
+    }
+    segment.push(point);
+    bounds.expandByPoint(point);
+    bounds.expandByPoint(new THREE.Vector3(eastM, GROUND_Y, -northM));
+    previousMs = sample.elapsedMs;
+  }
+
+  if (bounds.isEmpty()) return undefined;
+  const { center, radius } = bounds.getBoundingSphere(new THREE.Sphere());
+  const scale = Math.max(2, radius);
+  return {
+    segments: segments.filter((part) => part.length > 1),
+    center,
+    radius: scale,
+    cameraPosition: center.clone().add(new THREE.Vector3(scale * 0.9, scale * 1.65, scale * 2.45)),
+  };
+}
 
 /**
  * Interpolacja kątowa po najkrótszym łuku okręgu.
@@ -31,7 +70,8 @@ interface QuadcopterModelProps {
   enableAltitude3D: boolean;
   showBoundingBox: boolean;
   cameraFollowDrone: boolean;
-  controlsRef: React.MutableRefObject<any>;
+  trailCenter?: THREE.Vector3;
+  controlsRef: React.RefObject<OrbitControlsImpl | null>;
 }
 
 function QuadcopterModel({
@@ -40,13 +80,16 @@ function QuadcopterModel({
   enableAltitude3D,
   showBoundingBox,
   cameraFollowDrone,
+  trailCenter,
   controlsRef,
 }: QuadcopterModelProps) {
   const droneGroupRef = useRef<THREE.Group>(null);
   const propRefs = useRef<(THREE.Mesh | null)[]>([]);
   const altitudeStemRef = useRef<THREE.Mesh>(null);
   const groundRingRef = useRef<THREE.Mesh>(null);
-  const prevCameraTargetYRef = useRef<number>(LANDING_GEAR_OFFSET_M);
+  const rulerRef = useRef<THREE.Group>(null);
+  const offsetRef = useRef(new THREE.Vector3());
+  const targetRef = useRef(new THREE.Vector3());
 
   useFrame((state, delta) => {
     if (!droneGroupRef.current) return;
@@ -65,43 +108,38 @@ function QuadcopterModel({
       ? GROUND_Y + LANDING_GEAR_OFFSET_M + altitudeMeters
       : GROUND_Y + LANDING_GEAR_OFFSET_M;
 
-    droneGroupRef.current.position.y = THREE.MathUtils.lerp(
-      droneGroupRef.current.position.y,
-      targetY,
-      smoothing
-    );
-
-    const currentDroneY = droneGroupRef.current.position.y;
-    const heightAboveGround = Math.max(0.005, currentDroneY - GROUND_Y);
+    const target = targetRef.current.set(packet?.position?.eastM ?? 0, targetY, -(packet?.position?.northM ?? 0));
+    const current = droneGroupRef.current.position.lerp(target, smoothing);
+    const positionAvailable = !trailCenter || packet?.position !== undefined;
+    droneGroupRef.current.visible = positionAvailable;
+    const heightAboveGround = Math.max(0.005, current.y - GROUND_Y);
 
     // 2. Aktualizacja pionowej kolumny wysokości (od ziemi y=0 do spodu drona)
     if (altitudeStemRef.current) {
-      altitudeStemRef.current.position.y = GROUND_Y + heightAboveGround / 2;
+      altitudeStemRef.current.visible = positionAvailable;
+      altitudeStemRef.current.position.set(current.x, GROUND_Y + heightAboveGround / 2, current.z);
       altitudeStemRef.current.scale.set(1, heightAboveGround, 1);
     }
 
     // Pierścień rzutowania na ziemi (średnica 50 cm = obrys drona)
     if (groundRingRef.current) {
-      groundRingRef.current.position.y = GROUND_Y + 0.003;
+      groundRingRef.current.visible = positionAvailable;
+      groundRingRef.current.position.set(current.x, GROUND_Y + 0.003, current.z);
+    }
+    if (rulerRef.current) {
+      rulerRef.current.visible = positionAvailable;
+      rulerRef.current.position.set(current.x - 0.32, GROUND_Y, current.z);
     }
 
     // 3. Płynne prowadzenie kamery za wznoszącym się dronem w skali 1:1
-    if (controlsRef.current) {
-      const desiredTargetY = cameraFollowDrone
-        ? currentDroneY
-        : Math.max(0.5, currentDroneY * 0.5);
-
-      const newTargetY = THREE.MathUtils.lerp(
-        prevCameraTargetYRef.current,
-        desiredTargetY,
-        smoothing
-      );
-      const deltaY = newTargetY - prevCameraTargetYRef.current;
-
-      controlsRef.current.target.y = newTargetY;
-      state.camera.position.y += deltaY;
-      prevCameraTargetYRef.current = newTargetY;
-      controlsRef.current.update();
+    const controls = controlsRef.current;
+    if (controls) {
+      const offset = offsetRef.current.copy(controls.target).negate();
+      if (cameraFollowDrone && positionAvailable) controls.target.lerp(current, smoothing);
+      else if (trailCenter) controls.target.lerp(trailCenter, smoothing);
+      else controls.target.lerp(target.set(current.x, Math.max(0.5, current.y * 0.5), current.z), smoothing);
+      state.camera.position.add(offset.add(controls.target));
+      controls.update();
     }
 
     // 4. Orientacja kątowa z interpolacją po najkrótszym łuku (brak obrotu przy 350° -> 0°)
@@ -159,7 +197,7 @@ function QuadcopterModel({
       </mesh>
 
       {/* Miarka metryczna 3D wzdłuż osi wznoszenia (podziałka co 1 m, szersza co 5 m) */}
-      <group position={[-0.32, GROUND_Y, 0]}>
+      <group ref={rulerRef} position={[-0.32, GROUND_Y, 0]}>
         {rulerTicks.map((meter) => {
           const isMajor = meter % 5 === 0;
           return (
@@ -211,6 +249,12 @@ function QuadcopterModel({
 
       {/* Model drona w skali rzeczywistej 1:1 (mieści się w sześcianie 0.5m x 0.5m x 0.5m) */}
       <group ref={droneGroupRef}>
+        {trailCenter && !cameraFollowDrone && (
+          <mesh position={[0, 0.28, 0]} renderOrder={1}>
+            <sphereGeometry args={[0.16, 12, 8]} />
+            <meshBasicMaterial color="#38bdf8" depthTest={false} />
+          </mesh>
+        )}
         {showBoundingBox && (
           <mesh position={[0, 0, 0]}>
             <boxGeometry args={[DRONE_BOUNDS_M, DRONE_BOUNDS_M, DRONE_BOUNDS_M]} />
@@ -327,35 +371,38 @@ function QuadcopterModel({
 interface DroneAttitude3DProps {
   compact?: boolean;
   overridePacket?: TelemetryPacket | null;
-  maxAltitudeScale?: number;
+  trackSamples?: FlightSample[];
 }
 
 export default function DroneAttitude3D({
   compact = false,
   overridePacket,
+  trackSamples,
 }: DroneAttitude3DProps) {
   const { getHistory, subscribeChart, displayTelemetry } = useTelemetry();
   const latestPacketRef = useRef<TelemetryPacket | null>(null);
   const [lockYaw, setLockYaw] = useState(false);
   const [enableAltitude3D, setEnableAltitude3D] = useState(true);
   const [showBoundingBox, setShowBoundingBox] = useState(false);
-  const [cameraFollowDrone, setCameraFollowDrone] = useState(true);
-  const controlsRef = useRef<any>(null);
+  const trail = useMemo(() => buildTrail(trackSamples), [trackSamples]);
+  const [cameraFollowDrone, setCameraFollowDrone] = useState(!trail);
+  const controlsRef = useRef<OrbitControlsImpl>(null);
+  const camera = useMemo(() => ({
+    position: trail?.cameraPosition ?? new THREE.Vector3(0, 0.55, 1.15),
+    fov: 42,
+    near: 0.05,
+    far: Math.max(250, (trail?.radius ?? 0) * 8),
+  }), [trail]);
 
   const isReplayMode = overridePacket !== undefined;
 
   useEffect(() => {
     if (isReplayMode) return;
 
-    const history = getHistory();
-    if (history.length > 0) {
-      latestPacketRef.current = history[history.length - 1];
-    }
+    latestPacketRef.current = getHistory().at(-1) ?? null;
 
     const unsubscribe = subscribeChart((updatedHistory) => {
-      if (updatedHistory.length > 0) {
-        latestPacketRef.current = updatedHistory[updatedHistory.length - 1];
-      }
+      latestPacketRef.current = updatedHistory.at(-1) ?? null;
     });
 
     return () => unsubscribe();
@@ -368,39 +415,29 @@ export default function DroneAttitude3D({
   }, [isReplayMode, overridePacket]);
 
   const hudPacket = isReplayMode ? overridePacket : displayTelemetry;
+  const gridSize = trail ? Math.max(24, Math.ceil(trail.radius * 2.5)) : hudPacket?.position ? 30 : 10;
 
-  const toggleCameraMode = () => {
-    setCameraFollowDrone((prev) => {
-      const next = !prev;
-      if (controlsRef.current) {
-        const alt = latestPacketRef.current?.altitude ?? 0;
-        const obj = controlsRef.current.object as THREE.Camera;
-        if (!next) {
-          // Widok całej kolumny wysokości z dystansu (widać ziemię i drona w skali 1:1)
-          const dist = Math.max(4, alt * 1.35);
-          obj.position.set(0, Math.max(1.5, alt * 0.5), dist);
-        } else {
-          // Zbliżenie na drona 50x50x50 cm
-          obj.position.set(0, alt + 0.5, 1.15);
-        }
-        controlsRef.current.update();
-      }
-      return next;
-    });
-  };
+  function placeCamera(follow: boolean): void {
+    setCameraFollowDrone(follow);
+    const controls = controlsRef.current;
+    if (!controls) return;
 
-  const resetCamera = () => {
-    if (controlsRef.current) {
-      const alt = enableAltitude3D
-        ? latestPacketRef.current?.altitude ?? 0
-        : 0;
-      const obj = controlsRef.current.object as THREE.Camera;
-      controlsRef.current.target.set(0, alt + LANDING_GEAR_OFFSET_M, 0);
-      obj.position.set(0, alt + 0.55, 1.15);
-      setCameraFollowDrone(true);
-      controlsRef.current.update();
+    const packet = latestPacketRef.current;
+    const x = packet?.position?.eastM ?? 0;
+    const z = -(packet?.position?.northM ?? 0);
+    const alt = enableAltitude3D ? Math.max(0, packet?.altitude ?? 0) : 0;
+    if (!follow && trail) {
+      controls.target.copy(trail.center);
+      controls.object.position.copy(trail.cameraPosition);
+    } else if (follow) {
+      controls.target.set(x, alt + LANDING_GEAR_OFFSET_M, z);
+      controls.object.position.set(x, alt + 0.55, z + 1.15);
+    } else {
+      controls.target.set(x, Math.max(0.5, alt * 0.5), z);
+      controls.object.position.set(x, Math.max(1.5, alt * 0.5), z + Math.max(4, alt * 1.35));
     }
-  };
+    controls.update();
+  }
 
   return (
     <div className="relative w-full rounded-xl bg-zinc-900 border border-zinc-800 overflow-hidden flex flex-col">
@@ -418,7 +455,7 @@ export default function DroneAttitude3D({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={toggleCameraMode}
+            onClick={() => placeCamera(!cameraFollowDrone)}
             className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
               !cameraFollowDrone
                 ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
@@ -426,7 +463,7 @@ export default function DroneAttitude3D({
             }`}
           >
             <Eye className="w-3.5 h-3.5" />
-            {cameraFollowDrone ? "Kamera: Śledź drona" : "Kamera: Cała kolumna"}
+            {cameraFollowDrone ? "Kamera: Śledź drona" : trail ? "Kamera: Cała trasa" : "Kamera: Cała kolumna"}
           </button>
 
           <button
@@ -469,7 +506,7 @@ export default function DroneAttitude3D({
 
           <button
             type="button"
-            onClick={resetCamera}
+            onClick={() => placeCamera(!trail)}
             title="Resetuj widok kamery"
             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-xs font-medium border border-zinc-700 transition-colors cursor-pointer"
           >
@@ -482,7 +519,7 @@ export default function DroneAttitude3D({
       {/* Scena Three.js (1 jednostka = 1 metr, far = 200 m dla pełnego widoku wysokości) */}
       <div className={`relative w-full ${compact ? "h-64 sm:h-72" : "h-72 sm:h-96"}`}>
         <Canvas
-          camera={{ position: [0, 0.55, 1.15], fov: 42, near: 0.05, far: 250 }}
+          camera={camera}
           gl={{ antialias: true }}
         >
           <color attach="background" args={["#09090b"]} />
@@ -490,11 +527,18 @@ export default function DroneAttitude3D({
           <directionalLight position={[5, 30, 10]} intensity={1.2} />
           <directionalLight position={[-5, -10, -5]} intensity={0.3} />
 
-          {/* Siatka lądowiska 10m x 10m (1 kratka = 25 cm, dron zajmuje 2x2 kratki = 50x50 cm) */}
           <gridHelper
-            args={[10, 40, "#27272a", "#18181b"]}
-            position={[0, GROUND_Y, 0]}
+            args={[gridSize, gridSize === 10 ? 40 : Math.min(gridSize, 60), "#27272a", "#18181b"]}
+            position={[trail?.center.x ?? 0, GROUND_Y, trail?.center.z ?? 0]}
           />
+
+          {trail && (
+            <group position={[0, enableAltitude3D ? 0 : 0.025, 0]} scale={[1, enableAltitude3D ? 1 : 0.001, 1]}>
+              {trail.segments.map((points, index) => (
+                <Line key={index} points={points} color="#fbbf24" lineWidth={2} transparent opacity={0.75} />
+              ))}
+            </group>
+          )}
 
           {/* Okrąg lądowiska o średnicy 1.0 m na poziomie ziemi (y = 0 m) */}
           <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, GROUND_Y + 0.001, 0]}>
@@ -508,14 +552,16 @@ export default function DroneAttitude3D({
             enableAltitude3D={enableAltitude3D}
             showBoundingBox={showBoundingBox}
             cameraFollowDrone={cameraFollowDrone}
+            trailCenter={trail?.center}
             controlsRef={controlsRef}
           />
 
           <OrbitControls
             ref={controlsRef}
+            target={trail?.center}
             enablePan={false}
             minDistance={0.45}
-            maxDistance={60.0}
+            maxDistance={Math.max(60, (trail?.radius ?? 0) * 5)}
           />
         </Canvas>
 
@@ -545,6 +591,12 @@ export default function DroneAttitude3D({
               <strong className="text-emerald-400">Yaw:</strong>{" "}
               {hudPacket ? `${hudPacket.yaw.toFixed(0)}°` : "--"}
             </span>
+            {hudPacket?.position && (
+              <span>
+                <strong className="text-amber-400">Wschód / północ:</strong>{" "}
+                {hudPacket.position.eastM.toFixed(1)} / {hudPacket.position.northM.toFixed(1)} m
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-3 px-3 py-1.5 rounded-lg bg-zinc-950/85 border border-zinc-800 backdrop-blur-sm text-[11px] text-zinc-400">

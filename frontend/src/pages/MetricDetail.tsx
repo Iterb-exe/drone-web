@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { useParams, Link, Navigate } from "react-router-dom";
 import { ArrowLeft, Activity, Battery, Compass, ShieldAlert } from "lucide-react";
-import { useTelemetry } from "../context/TelemetryContext";
+import { useTelemetry } from "../context/useTelemetry";
 import RealtimeChart, { type SeriesConfig } from "../components/RealtimeChart";
 import DroneAttitude3D from "../components/DroneAttitude3D";
 import type { TelemetryPacket } from "../../../shared/types";

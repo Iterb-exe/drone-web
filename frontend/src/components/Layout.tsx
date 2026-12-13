@@ -1,10 +1,17 @@
 import { Link } from "react-router-dom";
 import { Radio } from "lucide-react";
-import { useTelemetry } from "../context/TelemetryContext";
+import { useTelemetry } from "../context/useTelemetry";
 import type { ReactNode } from "react";
 
 export default function Layout({ children }: { children: ReactNode }) {
-  const { connected } = useTelemetry();
+  const { connectionStatus, telemetryFresh } = useTelemetry();
+  const statusText = telemetryFresh
+    ? "Połączono (Live)"
+    : {
+        connecting: "Łączenie…",
+        connected: "Oczekiwanie na telemetrię",
+        reconnecting: "Wznawianie połączenia…",
+      }[connectionStatus];
 
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100 p-4 sm:p-6 lg:p-8 flex flex-col">
@@ -48,11 +55,11 @@ export default function Layout({ children }: { children: ReactNode }) {
         <div className="flex items-center gap-2 self-start sm:self-auto px-3 py-1.5 rounded-full bg-zinc-900 border border-zinc-800">
           <span
             className={`h-2.5 w-2.5 rounded-full ${
-              connected ? "bg-emerald-500 animate-pulse" : "bg-red-500"
+              telemetryFresh ? "bg-emerald-500 animate-pulse" : "bg-amber-500"
             }`}
           />
           <span className="text-xs sm:text-sm font-medium text-zinc-300">
-            {connected ? "Połączono (Live)" : "Rozłączono"}
+            {statusText}
           </span>
         </div>
       </header>

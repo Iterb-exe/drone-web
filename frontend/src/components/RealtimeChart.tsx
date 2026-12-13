@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import uPlot from "uplot";
-import { useTelemetry } from "../context/TelemetryContext";
+import { useTelemetry } from "../context/useTelemetry";
 import type { TelemetryPacket } from "../../../shared/types";
 
 export interface SeriesConfig {
