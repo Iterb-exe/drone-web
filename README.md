@@ -2,7 +2,7 @@
 
 A lightweight, real-time Ground Control Station (GCS) web application designed for wireless telemetry acquisition, live 1:1 metric 3D attitude and altitude visualization, high-frequency time-series plotting, and post-flight mission debriefing for a custom unmanned aerial vehicle (UAV / quadcopter).
 
-The system is organized as a lightweight monorepo comprising a Node.js hardware/telemetry bridge (USB Serial → WebSockets) and a mobile-first React operator dashboard (Vite + Tailwind CSS v4 + Three.js + uPlot + React Router).
+The system combines a Node.js telemetry bridge with local SQLite recording and a React dashboard. WebSockets carry live telemetry. The HTTP API serves recorded flights and samples.
 
 ---
 
@@ -13,41 +13,49 @@ The system is organized as a lightweight monorepo comprising a Node.js hardware/
                                                                │
                                                    ESP-NOW (2.4 GHz, Ch 1, 11 dBm)
                                                                ▼
-[React Dashboard (5173)] <--(WebSocket :8080)-- [Node.js Bridge] <--(USB-C Serial)-- [XIAO ESP32-C3 RX (GROUND)]
+[React Dashboard (5173)] <--(WebSocket + HTTP)-- [Node.js Bridge :8080] <--(USB-C Serial)-- [XIAO ESP32-C3 RX (GROUND)]
+                                                          │
+                                                        SQLite
 
 
 drone-web/
 ├── backend/        # Telemetry bridge server (Node.js + SerialPort + WebSockets)
 │   ├── src/
-│   │   └── index.ts # USB Serial ESP32-C3 receiver (auto-detect & reconnect) + 20 Hz mock fallback
+│   │   ├── index.ts           # HTTP API and live WebSocket
+│   │   ├── serial-source.ts   # GROUND discovery and USB serial reconnect
+│   │   ├── mock-source.ts     # Demonstration flight at 20 Hz
+│   │   ├── flight-recorder.ts # Session lifecycle and sample buffering
+│   │   ├── flight-store.ts    # SQLite schema and queries
+│   │   └── history-api.ts     # Read-only flight history
 │   ├── package.json
 │   └── tsconfig.json
 ├── frontend/       # Operator cockpit SPA (React 19 + TypeScript + Vite)
 │   ├── src/
 │   │   ├── components/ # Reusable UI (Layout, RealtimeChart, DroneAttitude3D)
 │   │   ├── context/    # TelemetryContext (WS connection, dual-rate throttling)
-│   │   ├── data/       # Historical session datasets (mockFlights pending SQLite)
+│   │   ├── data/       # History API client and display formatting
 │   │   ├── pages/      # Views (Dashboard, MetricDetail, FlightOverview)
 │   │   ├── App.tsx     # Application router configuration
 │   │   └── index.css   # Tailwind CSS v4 & uPlot theme rules
 │   ├── package.json
 │   └── vite.config.ts
 ├── shared/         # Shared TypeScript types & data contracts
-│   └── types.ts    # TelemetryPacket definition
+│   ├── types.ts    # Telemetry and flight history types
+│   └── telemetry.ts # Runtime validation for received packets
 └── package.json    # Root process orchestrator (concurrently)
 ```
 
 ### Technology Stack
 
 - **Hardware Telemetry Link:** STM32F411 flight controller (USART2, 115200 bps 8N1, DMA) → 2× Seeed Studio XIAO ESP32-C3 wireless bridge operating over ESP-NOW (Channel 1, TX power limited to 11 dBm for 2.4 GHz ExpressLRS coexistence) → USB-C Serial CDC.
-- **Backend:** Node.js, TypeScript, `ws` (native WebSockets), `serialport` & `@serialport/parser-readline`, `tsx` (TypeScript runtime watch).
+- **Backend:** Node.js, TypeScript, `ws`, `serialport`, `@serialport/parser-readline`, built-in `node:sqlite`, and `tsx`.
 - **Frontend:** React 19, TypeScript, Vite, Tailwind CSS v4, `react-router-dom`, `lucide-react`, uPlot (high-frequency Canvas plotting), Three.js / `@react-three/fiber` & `@react-three/drei` (true 1:1 metric scale 3D attitude & AGL altitude indicator).
 
 ### Key Architectural Features
 
 - **Mobile-First Design:** Responsive layout adapting fluidly from smartphones and tablets to wide multi-monitor desktop stations.
 - **Dual-Rate Telemetry Stream:** High-frequency 20 Hz (50 ms) data pump dedicated to canvas charts and 60 FPS 3D interpolation, coupled with a 2.5 Hz (400 ms) throttled state for jitter-free textual metric readouts.
-- **Auto-Detecting Hardware Bridge:** Automatically discovers the GROUND XIAO ESP32-C3 receiver by USB serial/MAC (`146393BCF8F0`) with fallback to Espressif VID (`303a`) and automatic 2-second reconnect on cable unplug/replug.
+- **Auto-Detecting Hardware Bridge:** Finds the GROUND receiver by USB serial/MAC (`146393BCF8F0`), or uses the only device with Espressif VID `303a`. Set `SERIAL_PORT` when discovery is ambiguous. USB serial and browser WebSocket connections recover automatically.
 - **True 1:1 Metric 3D Visualization (50 cm × 50 cm × 50 cm):** Procedural X-frame quadcopter scaled to 0.5 m dimensions in a true 1:1 metric coordinate space (1 unit = 1 m). Features shortest-path angular interpolation (`atan2` wrap-around safe across 359° → 0°), a vertical 1 m / 5 m altitude ruler, dynamic camera tracking, and full-column overview mode.
 - **Interactive Flight Replay (Timeline Scrubber):** Full post-flight 3D reconstruction with Play/Pause/Speed (1×, 2×, 5×) controls and non-blocking synchronized crosshairs across historical uPlot charts.
 - **Shared Contract:** Zero-overhead type sharing across backend and frontend via `shared/types.ts`.
@@ -71,7 +79,7 @@ export interface TelemetryPacket {
 
 ### Wire Format (NDJSON over UART / ESP-NOW)
 
-Each frame is transmitted at **20 Hz (every 50 ms)** as a single newline-terminated JSON object (≤ 249 bytes to fit within a single ESP-NOW payload):
+The hardware protocol describes one newline-terminated JSON object per frame at **20 Hz (every 50 ms)**. The value of `timestampMs` is controller uptime in milliseconds. Use a single line on the wire, with numeric readings and JSON booleans for both flags.
 
 ```json
 {
@@ -86,14 +94,14 @@ Each frame is transmitted at **20 Hz (every 50 ms)** as a single newline-termina
 }
 ```
 
-Diagnostic lines starting with `#` emitted by the ESP32-C3 receiver are automatically ignored by the backend parser.
+The parser ignores diagnostics starting with `#` and rejects incomplete or invalid packets. Packets may include `position` with local offsets `eastM` and `northM` in metres from takeoff. The simulator supplies these offsets. The history API adds `elapsedMs`, starting at zero for each recording, and `seq` for stable sample pagination.
 
 ## 📋 Prerequisites
 
 Ensure the following tools are installed on your development machine:
 
-- **Node.js:** v20.x or later (LTS recommended)
-- **npm:** v10.x or later
+- **Node.js:** 24 LTS (verified on v24.15.0)
+- **npm:** the version shipped with Node.js
 - **Git**
 - **Linux serial permissions** (for live ESP32-C3 USB access without `sudo`):
 
@@ -134,17 +142,13 @@ Because the project uses independent `package.json` manifests for root orchestra
 
 ```bash
 # 1. Install root dependencies (concurrently orchestrator)
-npm install
+npm ci
 
-# 2. Install backend dependencies (ws, serialport, tsx, typescript)
-cd backend
-npm install
-cd ..
+# 2. Install backend dependencies
+npm ci --prefix backend
 
-# 3. Install frontend dependencies (React, Vite, Tailwind v4, Router, uPlot, Three)
-cd frontend
-npm install
-cd ..
+# 3. Install frontend dependencies
+npm ci --prefix frontend
 ```
 
 ## ▶️ Running the Application
@@ -165,6 +169,13 @@ To explicitly override the detected serial port:
 SERIAL_PORT=/dev/ttyACM0 npm run dev
 ```
 
+PowerShell:
+
+```powershell
+$env:SERIAL_PORT = 'COM5'
+npm run dev
+```
+
 ### 2. Mock Telemetry Mode (No Hardware Required)
 
 For UI, 3D, or charting development without the ESP32-C3 link:
@@ -173,16 +184,48 @@ For UI, 3D, or charting development without the ESP32-C3 link:
 TELEMETRY_MODE=mock npm run dev
 ```
 
+PowerShell:
+
+```powershell
+$env:TELEMETRY_MODE = 'mock'
+npm run dev
+```
+
+The demo records one simulated circuit per backend start, with takeoff, horizontal motion, and landing. It then streams disarmed telemetry. History requests show flights from the active input mode.
+
 Both modes launch the full stack concurrently:
 
-- **Backend Bridge:** `ws://localhost:8080` (streams validated 20 Hz telemetry frames and logs live Hz diagnostics every 2 seconds).
-- **Frontend Dashboard:** `http://localhost:5173` (Vite dev server with Hot Module Replacement).
+- **Backend Bridge:** listens on `127.0.0.1:8080`. Use `WS_PORT` to change the backend port.
+- **Frontend Dashboard:** open `http://localhost:5173`. Vite proxies `/api` and `/telemetry` to the backend. If serving the production build separately, route both paths to the backend on the same origin and enable WebSocket upgrade for `/telemetry`.
+
+### Flight recordings
+
+The default database is `backend/data/flights.sqlite`. Set `FLIGHTS_DB_PATH` to use a different local file. Run one backend process per database.
+
+- Recording begins on arming. A first observed packet that is already armed starts a partial recording. The first valid disarmed packet is included in the session.
+- `TELEMETRY_TIMEOUT_MS` defaults to 5000 ms. The dashboard marks live telemetry as stale after 2000 ms. The backend keeps the session open until the recording timeout and then closes it at the last accepted sample. A confirmed rollback of the controller clock starts a new stream. Duplicate timestamps and short backward steps are ignored. The wire format currently carries no boot or packet sequence identifier.
+- Samples are committed in short batches. On restart, the backend closes an interrupted session at its last committed sample. The history indicates the end reason and whether an observed sample reported failsafe.
+- The replay and charts use elapsed sample time. The 3D player draws a route when position samples are available. Gaps longer than 250 ms break the route line and the replay charts.
+
+| HTTP endpoint | Result |
+|---|---|
+| `GET /api/flights?sortBy=id&direction=desc&limit=25` | Completed recordings. Sort by numeric ID, start date (`date`), or duration (`duration`), in `asc` or `desc` order. Pass `nextBeforeId` as `beforeId` with the same sort to load the next page. |
+| `GET /api/flights/:id` | Recording summary and statistics. |
+| `GET /api/flights/:id/samples?afterSeq=…&limit=2000` | Ordered sample page. Follow `nextAfterSeq` until it is `null`. |
+
+### Local verification
+
+```sh
+npm test
+npm run lint --prefix frontend
+npm run build --prefix frontend
+```
 
 ## 🌟 Current Capabilities
 
 The station operates in both **Live Hardware Mode (ESP-NOW / USB Serial)** and **Mock Telemetry Mode**:
 
-- **Live Wireless Telemetry Bridge:** Receives 20 Hz NDJSON frames over ESP-NOW from the STM32F411 + XIAO ESP32-C3 stack, validates packet integrity, and broadcasts over WebSockets with automatic serial port discovery and reconnect.
+- **Live Telemetry Bridge:** Receives NDJSON through the USB serial port of the XIAO GROUND receiver, validates packets and broadcasts them over WebSockets.
 - **Live HUD Dashboard (`/`):** Instant overview of battery status (4S LiPo), barometric height, IMU attitude angles, armed/failsafe status flags, and a live 3D orientation/elevation viewport.
 - **1:1 Metric 3D Attitude & Altitude Indicator (`DroneAttitude3D`):** Real-time 60 FPS interpolated quadcopter model (50 cm × 50 cm × 50 cm envelope) moving in true 1:1 metric elevation (1 unit = 1 m) alongside a vertical 1 m / 5 m graduated altitude mast, shortest-path Yaw interpolation, camera follow/column modes, and a 50 cm wireframe bounding box toggle.
 - **Responsive Flight Log Table:** Overview of previous flight sessions (start time, end time, total duration, and completion status) formatted for both mobile cards and desktop tables.
@@ -196,10 +239,10 @@ The station operates in both **Live Hardware Mode (ESP-NOW / USB Serial)** and *
 - Ensure your user belongs to the `dialout` group (`groups`) and re-login after running `sudo usermod -aG dialout "$USER"`.
 - Make sure no serial monitor (`arduino-cli monitor`, `tio`, `screen`, Arduino IDE) is currently holding the port open.
 
-### 2. Firefox can't establish a connection to `ws://localhost:8080`
+### 2. The dashboard keeps reconnecting
 
-- Check the terminal tab to ensure the backend process is running without errors.
-- Verify that port 8080 is not blocked or occupied by another process (`lsof -i :8080` on Linux, `netstat -ano | findstr :8080` on Windows).
+- Check the terminal to ensure the backend is running. Confirm the Vite process uses the same `WS_PORT`.
+- If the dashboard is waiting for telemetry, check the GROUND port and the serial input.
 
 ### 3. TypeScript Import Errors in Browser (does not provide an export named...)
 
@@ -211,10 +254,6 @@ The station operates in both **Live Hardware Mode (ESP-NOW / USB Serial)** and *
 
   This ensures the Vite compiler strips the interface completely during bundling, avoiding runtime module resolution errors.
 
-### 4. Windows Native Build Errors (`node-gyp rebuild failed`)
-
-- Native C++ database drivers (e.g., `better-sqlite3`) require Visual Studio C++ Build Tools on Windows. The project currently isolates flight history in a pure TypeScript mock layer (`src/data/mockFlights.ts`) during prototyping to guarantee zero-friction cross-platform development.
-
 ## 🗺️ Development Roadmap
 
 - [x] Monorepo scaffold with concurrent development pipeline.
@@ -224,8 +263,10 @@ The station operates in both **Live Hardware Mode (ESP-NOW / USB Serial)** and *
 - [x] Multi-view routing (`/`, `/metric/:metricId`, `/flight/:flightId`) via `react-router-dom`.
 - [x] Flight session history debriefing interface with min/max/average metrics.
 - [x] True 1:1 metric 3D attitude & AGL altitude visualization utilizing `@react-three/fiber` (50 cm quadcopter + historical timeline replay).
-- [x] Hardware UART / ESP-NOW integration using Node.js `serialport` for live STM32F411 + XIAO ESP32-C3 telemetry.
-- [ ] Persistent flight logging to local SQLite database via cross-platform storage adapter.
+- [x] Node.js `serialport` receiver for the GROUND end of the UART / ESP-NOW link.
+- [x] Persistent SQLite recording with flight history and replay.
+- [x] Automatic browser WebSocket reconnect.
+- [ ] Verify the end-to-end STM32F411 → ESP-NOW → USB serial path on the hardware and capture representative frames.
 
 ## 📄 License
 
