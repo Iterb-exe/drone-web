@@ -9,6 +9,11 @@ dist/
 *.db
 *.db-journal
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.db-wal
+*.db-shm
 
 # Edytory i system
 .DS_Store

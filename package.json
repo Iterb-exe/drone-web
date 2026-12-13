@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "npm test --prefix backend",
     "dev": "concurrently -n \"BACKEND,FRONTEND\" -c \"cyan,magenta\" \"npm run dev --prefix backend\" \"npm run dev --prefix frontend\""
   },
   "repository": {
@@ -21,9 +21,5 @@
   "homepage": "https://github.com/Iterb-exe/drone-web#readme",
   "devDependencies": {
     "concurrently": "^10.0.6"
-  },
-  "dependencies": {
-    "@serialport/parser-readline": "^13.0.0",
-    "serialport": "^13.0.0"
   }
 }
