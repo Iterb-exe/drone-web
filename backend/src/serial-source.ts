@@ -7,24 +7,91 @@ const GROUND_MAC = "146393BCF8F0";
 const ESPRESSIF_VID = "303a";
 const BAUD_RATE = 115200;
 const RETRY_MS = 2000;
+const RAD2DEG = 180 / Math.PI;
+const MPU6050_GYRO_LSB_PER_DPS = 131; // ±250 °/s w drone/firmware/Mpu6050.cpp
 
-async function resolveGroundPort(explicitPort?: string): Promise<string | undefined> {
+interface T1ParserState {
+  lastUptimeMs?: number;
+  integratedYawDeg: number;
+}
+
+function parseT1CsvLine(
+  rawLine: string,
+  state: T1ParserState,
+): TelemetryPacket | null {
+  const line = rawLine.trim();
+  if (!line.startsWith("T1,")) return null;
+
+  // Format: T1,uptime_ms,imu_ok,ax,ay,az,gx,gy,gz,dshot_cmd,ready
+  const parts = line.split(",");
+  if (parts.length !== 11) return null;
+
+  const nums = parts.slice(1).map(Number);
+  if (nums.some((value) => !Number.isFinite(value))) return null;
+
+  const [uptimeMs, imuOk, axRaw, ayRaw, azRaw, , , gzRaw, , ready] = nums;
+  if (!Number.isSafeInteger(uptimeMs) || uptimeMs < 0) return null;
+
+  let roll = 0;
+  let pitch = 0;
+
+  if (imuOk === 1 && (axRaw !== 0 || ayRaw !== 0 || azRaw !== 0)) {
+    pitch = Math.atan2(-axRaw, Math.hypot(ayRaw, azRaw)) * RAD2DEG;
+    roll = Math.atan2(ayRaw, azRaw) * RAD2DEG;
+
+    if (state.lastUptimeMs !== undefined) {
+      const dtSec = (uptimeMs - state.lastUptimeMs) / 1000;
+      if (dtSec > 0 && dtSec < 0.5) {
+        const gzDps = gzRaw / MPU6050_GYRO_LSB_PER_DPS;
+        state.integratedYawDeg =
+          (state.integratedYawDeg + gzDps * dtSec + 360) % 360;
+      } else if (dtSec < 0) {
+        state.integratedYawDeg = 0;
+      }
+    }
+    state.lastUptimeMs = uptimeMs;
+  }
+
+  return {
+    timestampMs: uptimeMs,
+    roll: Number(roll.toFixed(2)),
+    pitch: Number(pitch.toFixed(2)),
+    yaw: Number(state.integratedYawDeg.toFixed(2)),
+    altitude: 0,
+    batteryVoltage: 0,
+    isArmed: ready === 1,
+    failsafe: false,
+  };
+}
+
+async function resolveGroundPort(
+  explicitPort?: string,
+): Promise<string | undefined> {
   if (explicitPort) return explicitPort;
 
   const ports = await SerialPort.list();
   const ground = ports.find((port) =>
-    (port.serialNumber ?? "").replace(/[:-]/g, "").toUpperCase().includes(GROUND_MAC),
+    (port.serialNumber ?? "")
+      .replace(/[:-]/g, "")
+      .toUpperCase()
+      .includes(GROUND_MAC),
   );
   if (ground) return ground.path;
 
-  const candidates = ports.filter((port) => port.vendorId?.toLowerCase() === ESPRESSIF_VID);
+  const candidates = ports.filter(
+    (port) => port.vendorId?.toLowerCase() === ESPRESSIF_VID,
+  );
   if (candidates.length > 1) {
-    console.warn("[Serial] Wykryto kilka urządzeń Espressif. Wskaż GROUND w SERIAL_PORT.");
+    console.warn(
+      "[Serial] Wykryto kilka urządzeń Espressif. Wskaż GROUND w SERIAL_PORT.",
+    );
   }
   return candidates.length === 1 ? candidates[0].path : undefined;
 }
 
-export function startSerialSource(onPacket: (packet: TelemetryPacket) => void): () => void {
+export function startSerialSource(
+  onPacket: (packet: TelemetryPacket) => void,
+): () => void {
   let activePort: SerialPort | undefined;
   let retryTimer: NodeJS.Timeout | undefined;
   let stopped = false;
@@ -47,12 +114,18 @@ export function startSerialSource(onPacket: (packet: TelemetryPacket) => void): 
         return;
       }
 
-      const port = new SerialPort({ path, baudRate: BAUD_RATE, autoOpen: false });
+      const port = new SerialPort({
+        path,
+        baudRate: BAUD_RATE,
+        autoOpen: false,
+      });
       activePort = port;
+      const t1State: T1ParserState = { integratedYawDeg: 0 };
       const parser = port.pipe(new ReadlineParser({ delimiter: "\n" }));
       parser.on("data", (line: string) => {
         if (stopped || activePort !== port) return;
-        const packet = parseTelemetryLine(line);
+        const packet =
+          parseT1CsvLine(line, t1State) ?? parseTelemetryLine(line);
         if (packet) onPacket(packet);
       });
 
@@ -77,7 +150,9 @@ export function startSerialSource(onPacket: (packet: TelemetryPacket) => void): 
         } else if (stopped) {
           port.close();
         } else {
-          console.log(`[Serial] Połączono z XIAO GROUND na ${path} (${BAUD_RATE} bps).`);
+          console.log(
+            `[Serial] Połączono z XIAO GROUND na ${path} (${BAUD_RATE} bps).`,
+          );
         }
       });
     } catch (error) {
