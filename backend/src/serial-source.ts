@@ -10,12 +10,12 @@ const RETRY_MS = 2000;
 const RAD2DEG = 180 / Math.PI;
 const MPU6050_GYRO_LSB_PER_DPS = 131; // ±250 °/s w drone/firmware/Mpu6050.cpp
 
-interface T1ParserState {
+export interface T1ParserState {
   lastUptimeMs?: number;
   integratedYawDeg: number;
 }
 
-function parseT1CsvLine(
+export function parseT1CsvLine(
   rawLine: string,
   state: T1ParserState,
 ): TelemetryPacket | null {
